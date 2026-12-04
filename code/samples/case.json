@@ -1,0 +1,88 @@
+{
+  "source_case": "npu_cases[0]",
+  "function": "impl",
+  "attributes": {
+    "mode": "add"
+  },
+  "inputs": [
+    {
+      "name": "a",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "a.bin",
+          "dtype": "uint32",
+          "shape": [
+            3,
+            1
+          ],
+          "bytes": 12,
+          "elements": 3,
+          "range": null,
+          "value": [
+            [
+              2147483647
+            ],
+            [
+              4294967295
+            ],
+            [
+              2147483648
+            ]
+          ],
+          "url": null
+        }
+      ]
+    },
+    {
+      "name": "b",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "b.bin",
+          "dtype": "uint32",
+          "shape": [
+            3,
+            1
+          ],
+          "bytes": 12,
+          "elements": 3,
+          "range": null,
+          "value": [
+            [
+              1
+            ],
+            [
+              1
+            ],
+            [
+              2147483648
+            ]
+          ],
+          "url": null
+        }
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "name": "result",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "result.bin",
+          "dtype": "uint32",
+          "shape": [
+            3,
+            2
+          ],
+          "bytes": 24,
+          "elements": 6,
+          "rtol": 0,
+          "atol": 0,
+          "tol": 0
+        }
+      ]
+    }
+  ]
+}
