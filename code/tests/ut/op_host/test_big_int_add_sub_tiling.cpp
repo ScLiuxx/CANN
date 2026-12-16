@@ -1,90 +1,155 @@
-#include <iostream>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <string>
+#include <vector>
+
 #include <gtest/gtest.h>
-#include "tiling_context_faker.h"
-#include "tiling_case_executor.h"
+
 #include "big_int_add_sub_tiling_data.h"
+#include "infershape_case_executor.h"
+#include "tiling_case_executor.h"
 
 namespace BigIntAddSubUT {
-using namespace std;
-using namespace ge;
-using namespace gert;
-static const std::string OP_NAME = "BigIntAddSub";
+namespace {
+constexpr char kOpName[] = "BigIntAddSub";
 
-struct BigIntAddSubTestParam {
-    std::string caseName;
-    std::initializer_list<int64_t> aShape;
-    ge::DataType aDtype;
-    ge::Format aFormat;
-    std::initializer_list<int64_t> bShape;
-    ge::DataType bDtype;
-    ge::Format bFormat;
-    std::initializer_list<int64_t> result_0Shape;
-    ge::DataType result_0Dtype;
-    ge::Format result_0Format;
-    std::string socVersion;
-    ge::graphStatus status;
-    uint64_t expectTilingKey;
-    std::string expectTilingData;
-    std::vector<size_t> expectWorkspaces;
-    uint64_t maxAIVNum;
+struct CompileInfo {};
+
+struct TilingCase {
+    const char* name;
+    int64_t batchSize;
+    int64_t words;
+    const char* mode;
+    uint64_t availableCores;
     uint64_t ubSize;
-    uint64_t tilingDataMaxSize;
+    size_t expectedBlocks;
+    uint32_t expectedTileRows;
+    int64_t expectedKey;
 };
 
-// TODO: 以下期望值基于初始模板实现，修改 tiling 逻辑后请更新：
-//   expectTilingKey:  参考 op_kernel/big_int_add_sub_tiling_key.h 和 op_host/big_int_add_sub_tiling.cpp 中 tilingKey 的逻辑
-//   expectTilingData: 参考 op_host/big_int_add_sub_tiling.cpp 中 TilingData 各字段的赋值
-//   expectWorkspaces: 参考 op_host/big_int_add_sub_tiling.cpp 中 GetWorkspaceSize 的逻辑
-static BigIntAddSubTestParam testCases[] = {
-    {"big_int_add_sub_0", {3, 1}, ge::DT_UINT32, ge::FORMAT_ND, {3, 1}, ge::DT_UINT32, ge::FORMAT_ND, {3, 2}, ge::DT_UINT32, ge::FORMAT_ND, "Ascend910B", ge::GRAPH_SUCCESS, 1UL, "0 1 0 ", {0}, 64, 262144, 4096},
+constexpr TilingCase kTilingCases[] = {
+    {"DefaultAdd", 3, 1, nullptr, 64, 262144, 1, 8, 19},
+    {"TinyNeighbor", 4, 1, "add", 40, 196608, 1, 8, 4},
+    {"TinyWideAdd", 4, 128, "add", 40, 196608, 4, 8, 20},
+    {"TinyWideSub", 4, 128, "sub", 40, 196608, 4, 8, 21},
+    {"TinyWideOneRowPerCore", 4, 128, "add", 4, 4096, 4, 8, 20},
+    {"TinyWideFewerCores", 4, 128, "sub", 3, 196608, 1, 8, 1},
+    {"WideTwoTilesFewerCores", 4096, 128, "add", 31, 196608, 31, 80, 2},
+    {"SixteenWordFewerCores", 4096, 16, "add", 15, 196608, 15, 280, 0},
+    {"ExplicitAdd", 8, 2, "add", 64, 262144, 1, 8, 0},
+    {"SubWithPartialGroup", 17, 127, "sub", 64, 262144, 17, 8, 1},
+    {"ReducedUnifiedBuffer", 96, 128, "sub", 2, 25000, 2, 8, 1},
+    {"AdjacentBatchUsesGenericTiling", 4095, 3, "add", 40, 196608, 40, 104, 0},
+    {"FixedShapeSubtractUsesGenericTiling", 4096, 3, "sub", 40, 196608, 40, 104, 1},
+    {"FixedWord1024", 4096, 1, "add", 40, 196608, 4, 1024, 6},
+    {"FixedWord4096", 65536, 1, nullptr, 48, 196608, 16, 4096, 7},
+    {"SingleWordReducedUb", 65536, 1, "add", 40, 131584, 16, 4096, 7},
+    {"SingleWordUbFallback", 65536, 1, "add", 40, 131552, 40, 1640, 4},
+    {"FixedThreeWordTile", 4096, 3, "add", 40, 196608, 8, 512, 8},
+    {"FixedFourWordTile", 4096, 4, "add", 40, 196608, 8, 512, 9},
+    {"CompactOneTile", 4096, 8, "add", 40, 196608, 16, 256, 10},
+    {"CompactOneTileMinimumCores", 4096, 8, "add", 16, 54272, 16, 256, 10},
+    {"CompactOneTileFewerCores", 4096, 8, "add", 15, 196608, 15, 280, 0},
+    {"SixteenWordOneTile", 4096, 16, "add", 40, 196608, 16, 256, 11},
+    {"ThreeWordTiling", 65536, 3, "add", 40, 196608, 20, 3328, 12},
+    {"FourWordTiling", 65536, 4, "add", 48, 196608, 24, 1408, 13},
+    {"TripletExactFit", 65536, 3, "add", 40, 146944, 20, 3328, 12},
+    {"TripletMissingBlock", 65536, 3, "add", 40, 146912, 40, 1632, 0},
+    {"FourPrefetchExactFit", 65536, 4, "add", 40, 172032, 24, 1408, 13},
+    {"FourPrefetchMissingBlock", 65536, 4, "add", 40, 172000, 40, 1256, 2},
+    {"FourPrefetchMinimumCores", 65536, 4, "add", 24, 196608, 24, 1408, 13},
+    {"SingleWordWithFewerCores", 65536, 1, "add", 15, 196608, 15, 4376, 0},
+    {"CompactPrefetch", 65536, 8, "add", 40, 196608, 32, 1024, 16},
+    {"WideTwoTiles", 4096, 128, "add", 40, 196608, 32, 64, 14},
+    {"WideTwoTilesLowerUbFallback", 4096, 128, "add", 40, 172032, 40, 80, 2},
+    {"MaxInputElements", 65536, 128, "add", 40, 196608, 40, 64, 15},
+    {"WideInputPairsLowerUbFallback", 65536, 128, "add", 40, 172032, 40, 80, 2},
+    {"WideInputPairsFewerCores", 65536, 128, "add", 32, 196608, 32, 80, 2},
+    {"AlignedAddPrefetch", 65536, 16, "add", 40, 196608, 32, 448, 17},
+    {"SixteenPartialTileExactFit", 65536, 16, "add", 40, 179200, 32, 448, 17},
+    {"SixteenPartialTileMissingBlock", 65536, 16, "add", 40, 179168, 40, 328, 2},
+    {"TripletFewerCores", 65536, 3, "add", 19, 196608, 19, 1632, 0},
+    {"FourWordFewerCores", 65536, 4, "add", 23, 196608, 23, 1256, 2},
+    {"CompactPrefetchFewerCores", 65536, 8, "add", 31, 196608, 31, 648, 2},
+    {"AlignedAddFewerCores", 65536, 16, "add", 31, 196608, 31, 328, 2},
+    {"AlignedSubtractPrefetch", 1048576, 8, "sub", 40, 196608, 40, 896, 18},
+    {"StreamExactlyFits", 65536, 8, "add", 40, 173056, 32, 1024, 16},
+    {"StreamMissingOneBlock", 65536, 8, "add", 40, 173024, 40, 648, 2},
+    {"SubStreamExactlyFits", 1048576, 8, "sub", 40, 182272, 40, 896, 18},
+    {"SubStreamMissingOneBlock", 1048576, 8, "sub", 40, 182240, 40, 648, 3},
+    {"WideExactFit", 4096, 128, "add", 40, 176896, 32, 64, 14},
+    {"WideMissingOneBlock", 4096, 128, "add", 40, 176864, 40, 80, 2},
+    {"StreamOtherMode", 65536, 8, "sub", 40, 196608, 40, 648, 3},
+    {"StreamFewerCores", 1048576, 8, "sub", 32, 196608, 32, 648, 3},
+    {"BelowStreamingThreshold", 87381, 12, "add", 16, 262144, 16, 440, 0},
+    {"AboveStreamingThreshold", 87382, 12, "add", 16, 262144, 16, 440, 2},
+    {"StreamingSubtract", 262144, 6, "sub", 16, 262144, 16, 856, 3},
+    {"BelowSingleWordStreamingThreshold", 262143, 1, "sub", 16, 262144, 16, 5120, 1},
+    {"MaxBatchSize", 1048576, 1, "sub", 16, 262144, 16, 4096, 3},
 };
 
-class BigIntAddSubTilingTest : public testing::TestWithParam<BigIntAddSubTestParam> {
-protected:
-    static void SetUpTestCase() {
-        std::cout << "BigIntAddSubTilingTest SetUp." << std::endl;
-    }
-    static void TearDownTestCase() {
-        std::cout << "BigIntAddSubTilingTest TearDown." << std::endl;
-    }
-};
+class BigIntAddSubTilingTest : public testing::TestWithParam<TilingCase> {};
 
-struct BigIntAddSubCompileInfo {} compileInfo;
-
-static void TestOneParamCase(const BigIntAddSubTestParam &param)
+TEST_P(BigIntAddSubTilingTest, SetsModeAndRowTiling)
 {
-    gert::StorageShape aShape = {param.aShape, param.aShape};
-    gert::StorageShape bShape = {param.bShape, param.bShape};
-    gert::StorageShape result_0Shape = {param.result_0Shape, param.result_0Shape};
-    std::vector<gert::TilingContextPara::TensorDescription> inputTensorDesc_(
-        {{aShape, param.aDtype, param.aFormat},
-        {bShape, param.bDtype, param.bFormat}});
-    std::vector<gert::TilingContextPara::TensorDescription> outputTensorDesc_(
-        {{result_0Shape, param.result_0Dtype, param.result_0Format}});
-    std::vector<gert::TilingContextPara::OpAttr> attrs_;
-    attrs_.push_back(gert::TilingContextPara::OpAttr("mode", Ops::Math::AnyValue::CreateFrom<std::string>("add")));
-    gert::TilingContextPara tilingContextPara(
-        OP_NAME,
-        inputTensorDesc_,
-        outputTensorDesc_,
-        attrs_,
-        &compileInfo,
-        param.maxAIVNum,
-        param.ubSize,
-        param.tilingDataMaxSize);
-    ExecuteTestCase(tilingContextPara, param.status, param.expectTilingKey,
-                    param.expectTilingData, param.expectWorkspaces);
+    const auto& test = GetParam();
+    const gert::StorageShape input = {{test.batchSize, test.words}, {test.batchSize, test.words}};
+    const gert::StorageShape output = {{test.batchSize, test.words + 1}, {test.batchSize, test.words + 1}};
+    std::vector<gert::TilingContextPara::OpAttr> attrs;
+    if (test.mode != nullptr) {
+        attrs.emplace_back("mode", Ops::Math::AnyValue::CreateFrom<std::string>(test.mode));
+    }
+    CompileInfo compileInfo;
+    const gert::TilingContextPara context(kOpName,
+        {{input, ge::DT_UINT32, ge::FORMAT_ND}, {input, ge::DT_UINT32, ge::FORMAT_ND}},
+        {{output, ge::DT_UINT32, ge::FORMAT_ND}}, attrs, &compileInfo, test.availableCores, test.ubSize);
+
+    TilingInfo info;
+    ASSERT_TRUE(ExecuteTiling(context, info));
+    EXPECT_EQ(info.tilingKey, test.expectedKey);
+    EXPECT_EQ(info.blockNum, test.expectedBlocks);
+    EXPECT_EQ(info.workspaceSizes, std::vector<int64_t>{0});
+    ASSERT_EQ(info.tilingDataSize, sizeof(BigIntAddSubTilingData));
+
+    BigIntAddSubTilingData data{};
+    std::memcpy(&data, info.tilingData.get(), sizeof(data));
+    EXPECT_EQ(data.totalNum, test.batchSize * test.words);
+    EXPECT_EQ(data.blockFactor, test.words);
+    EXPECT_EQ(data.ubFactor, test.expectedTileRows * test.words);
 }
 
-TEST_P(BigIntAddSubTilingTest, tiling_test)
+INSTANTIATE_TEST_SUITE_P(BigIntAddSubCases, BigIntAddSubTilingTest,
+    testing::ValuesIn(kTilingCases), [](const testing::TestParamInfo<TilingCase>& info) {
+        return info.param.name;
+    });
+
+void CheckOutputShape(std::initializer_list<int64_t> aDims, std::initializer_list<int64_t> bDims,
+    ge::graphStatus status, const std::vector<std::vector<int64_t>>& expectedShape)
 {
-    const BigIntAddSubTestParam &param = GetParam();
-    TestOneParamCase(param);
+    const gert::StorageShape a = {aDims, aDims};
+    const gert::StorageShape b = {bDims, bDims};
+    const gert::StorageShape output = {{}, {}};
+    gert::InfershapeContextPara context(kOpName,
+        {{a, ge::DT_UINT32, ge::FORMAT_ND}, {b, ge::DT_UINT32, ge::FORMAT_ND}},
+        {{output, ge::DT_UINT32, ge::FORMAT_ND}});
+    ExecuteTestCase(context, status, expectedShape);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    BigIntAddSubTilingTests,
-    BigIntAddSubTilingTest,
-    testing::ValuesIn(testCases));
-
+TEST(BigIntAddSubShapeTest, ExtendsKnownWidthByOneWord)
+{
+    CheckOutputShape({17, 12}, {17, 12}, ge::GRAPH_SUCCESS, {{17, 13}});
+    CheckOutputShape({-1, 128}, {-1, 128}, ge::GRAPH_SUCCESS, {{-1, 129}});
 }
+
+TEST(BigIntAddSubShapeTest, PreservesUnknownWidth)
+{
+    CheckOutputShape({5, -1}, {5, -1}, ge::GRAPH_SUCCESS, {{5, -1}});
+}
+
+TEST(BigIntAddSubShapeTest, RejectsDifferentWidths)
+{
+    CheckOutputShape({5, 4}, {5, 3}, ge::GRAPH_FAILED, {});
+}
+}  // namespace
+}  // namespace BigIntAddSubUT

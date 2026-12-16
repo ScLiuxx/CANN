@@ -6,28 +6,26 @@
 #include "register/op_impl_registry.h"
 #include "exe_graph/runtime/infer_shape_context.h"
 
-using namespace ge;
-
 namespace ops {
 
 static ge::graphStatus InferShapeBigIntAddSub(gert::InferShapeContext* context)
 {
-    // TODO: 实现形状推导逻辑
-    const gert::Shape* input_shape = (2 > 0) ? context->GetInputShape(0) : nullptr;
-    // 注意：无输入算子时 input_shape 为 nullptr，需在此处手动设置输出 shape
+    const auto* a = context->GetInputShape(0);
+    const auto* b = context->GetInputShape(1);
+    auto* result = context->GetOutputShape(0);
+    if (a == nullptr || b == nullptr || result == nullptr || a->GetDimNum() != 2 || b->GetDimNum() != 2) {
+        return ge::GRAPH_FAILED;
+    }
 
-    for (size_t i = 0; i < 1; i++) {
-        gert::Shape* output_shape = context->GetOutputShape(i);
-        if (output_shape == nullptr) {
+    *result = *a;
+    for (size_t axis = 0; axis < 2; ++axis) {
+        const auto aDim = a->GetDim(axis);
+        const auto bDim = b->GetDim(axis);
+        if (aDim >= 0 && bDim >= 0 && aDim != bDim) {
             return ge::GRAPH_FAILED;
         }
-        const gert::Shape* in_shape = (i < 2) ? context->GetInputShape(i) : input_shape;
-        if (in_shape == nullptr) {
-            in_shape = input_shape;
-        }
-        if (in_shape != nullptr) {
-            *output_shape = *in_shape;
-        }
+        const auto dim = aDim >= 0 ? aDim : bDim;
+        result->SetDim(axis, axis == 1 && dim >= 0 ? dim + 1 : dim);
     }
     return ge::GRAPH_SUCCESS;
 }

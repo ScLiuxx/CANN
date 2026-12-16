@@ -13,7 +13,7 @@ endif()
 
 message(STATUS "Using CANN_HOME: ${CANN_HOME}")
 
-set(SOC_VERSION "Ascend910B1")
+set(SOC_VERSION "Ascend910B4")
 
 set(tikicpulib_DIR ${CANN_HOME}/tools/tikicpulib/lib/cmake)
 find_package(tikicpulib REQUIRED)
@@ -88,7 +88,7 @@ target_link_libraries(${UT_EXE} PRIVATE
 )
 
 set_target_properties(${UT_EXE} PROPERTIES
-    INSTALL_RPATH "$ORIGIN;${CANN_HOME}/lib64;${CANN_HOME}/tools/tikicpulib/lib;${CANN_HOME}/tools/tikicpulib/lib/Ascend910B1;${CANN_HOME}/${CMAKE_SYSTEM_PROCESSOR}-linux/simulator/Ascend910B1/lib"
+    INSTALL_RPATH "$ORIGIN;${CANN_HOME}/lib64;${CANN_HOME}/tools/tikicpulib/lib;${CANN_HOME}/tools/tikicpulib/lib/${SOC_VERSION};${CANN_HOME}/${CMAKE_SYSTEM_PROCESSOR}-linux/simulator/${SOC_VERSION}/lib"
     BUILD_WITH_INSTALL_RPATH TRUE
 )
 
