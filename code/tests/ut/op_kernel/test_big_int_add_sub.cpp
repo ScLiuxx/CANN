@@ -449,15 +449,16 @@ void CheckFixedBlock(uint32_t rows, uint32_t words, uint32_t tileRows, bool subt
             std::generate_n(a.begin() + begin, words, [&] { return random(); });
             std::generate_n(b.begin() + begin, words, [&] { return random(); });
         }
-        if constexpr (key == 12 || key == 13 || key == 16 || key == 17 || key == 18) {
-            // Force a carry or borrow through the top word at the end of
-            // each 128-row group, then check the next row starts at zero.
-            if ((row + 1) % 128 == 0) {
+        if constexpr (key == 12 || key == 13 || key == 14 || key == 16 || key == 17 || key == 18) {
+            // Exercise both sides of the DMA boundaries. The wide pairs
+            // can start on an eight-row boundary, the 448-row tiles on 64.
+            constexpr uint32_t group = key == 14 ? 8 : (key == 17 ? 64 : 128);
+            if ((row + 1) % group == 0) {
                 std::fill_n(a.begin() + begin, words, subtract ? 0u : UINT32_MAX);
                 std::fill_n(b.begin() + begin, words, 0u);
                 a[begin + words - 1] = subtract ? 0x80000000u : 0x7fffffffu;
                 b[begin] = 1;
-            } else if (row % 128 == 0) {
+            } else if (row % group == 0) {
                 std::fill_n(a.begin() + begin, words, 0u);
                 std::fill_n(b.begin() + begin, words, 0u);
             }
@@ -527,9 +528,10 @@ TEST(BigIntAddSubKernelTest, PackedFixedRows)
     CheckFixedSchedule<11>(true);
     CheckFixedSchedule<12>(true);
     CheckFixedSchedule<13>(true);
-    CheckFixedSchedule<14>();
-    CheckFixedSchedule<16>();
-    CheckFixedSchedule<17>();
+    // Cover both block sizes and the transition to the shorter blocks.
+    CheckFixedSchedule<14>(true);
+    CheckFixedSchedule<16>(true);
+    CheckFixedSchedule<17>(true);
     CheckFixedSchedule<18>();
 }
 

@@ -68,16 +68,16 @@ struct Tile {
 constexpr Tile tiles[] = {
     {BIGINTADDSUB_TPL_SCH_MODE_6,     4096,   1,  4, 1024, false},
     {BIGINTADDSUB_TPL_SCH_MODE_7,    65536,   1, 16, 4096, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_8,     4096,   3,  8,  512, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_9,     4096,   4,  8,  512, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_8,     4096,   3, 16,  256, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_9,     4096,   4, 16,  256, false},
     {BIGINTADDSUB_TPL_SCH_MODE_10,    4096,   8, 16,  256, false},
     {BIGINTADDSUB_TPL_SCH_MODE_11,    4096,  16, 16,  256, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_12,   65536,   3, 20, 3328, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_13,   65536,   4, 24, 1408, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_14,    4096, 128, 32,   64, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_12,   65536,   3, 32, 2048, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_13,   65536,   4, 32, 1024, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_14,    4096, 128, 40,   64, false},
     {BIGINTADDSUB_TPL_SCH_MODE_15,   65536, 128, 40,   64, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_16,   65536,   8, 32, 1024, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_17,   65536,  16, 32,  448, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_16,   65536,   8, 40,  896, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_17,   65536,  16, 40,  448, false},
     {BIGINTADDSUB_TPL_SCH_MODE_18,1048576,   8, 40,  896, true},
 };
 
@@ -85,7 +85,9 @@ constexpr Tile tiles[] = {
 // when 128-row groups would leave some vector cores idle.
 constexpr unsigned GroupRows(const Tile& tile)
 {
-    return tile.batch < 128 * tile.blocks ? 8 : 128;
+    // Balance the 64-row wide tiles individually. Each input tile is
+    // 32 KiB and each output tile starts on a 256-byte boundary.
+    return tile.batch < 128 * tile.blocks ? 8 : (tile.words == 128 ? tile.capacityRows : 128);
 }
 
 constexpr unsigned kBankPaddingBytes = 256;
@@ -95,7 +97,7 @@ constexpr unsigned kMaskSpaceBytes = 1024 + kBankPaddingBytes;
 // buffer so both halves of a large block fit in UB.
 constexpr unsigned TripletSegmentRows(unsigned rows)
 {
-    return rows > 2048 ? rows / 2 : rows;
+    return rows >= 2048 ? rows / 2 : rows;
 }
 
 // The C++11 tiling generator and device must agree on the last byte of UB.
@@ -111,19 +113,10 @@ constexpr unsigned PackedSlotWords(unsigned rows, unsigned words)
     return (rows * (words + 1) + 127) / 128 * 128;
 }
 
-// With two 512-row ends and a 1024-row middle tile, the two ends
-// can use the same half-size slot. Other schedules use equal slots.
-constexpr unsigned FirstSlotRows(unsigned rows, unsigned words)
-{
-    return rows == 1024 && words == 8 ? rows / 2 : rows;
-}
-
 constexpr unsigned StreamBytes(unsigned rows, unsigned words)
 {
-    // Each left slot doubles as a packed output. Four-word rows use
-    // three interleaved blocks in the shared scratch, other rows two.
-    return (((words == 4 ? 4 : 3) * rows + FirstSlotRows(rows, words)) * words +
-            PackedSlotWords(rows, words) + PackedSlotWords(FirstSlotRows(rows, words), words)) * sizeof(unsigned) +
+    // Two packed left slots, two right slots, and the shared work area.
+    return ((words == 4 ? 5 : 4) * rows * words + 2 * PackedSlotWords(rows, words)) * sizeof(unsigned) +
            2 * kMaskSpaceBytes + 2 * kBankPaddingBytes;
 }
 
