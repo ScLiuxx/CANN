@@ -413,7 +413,7 @@ TEST(BigIntAddSubKernelTest, TripletSignAndTileBoundaries)
     // Check cancellation and positive overflow on opposite sides of
     // the boundary where the two segments reuse the widening buffer.
     constexpr auto segment = bigint_fixed::TripletSegmentRows(FixedTile<12>().capacityRows);
-    static_assert(segment * 2 == rows, "this case must run both triplet segments");
+    static_assert(segment < rows && rows < 2 * segment, "expected a shorter second triplet segment");
     std::fill_n(a.begin() + (segment - 1) * 3, 6, UINT32_MAX);
     std::fill_n(b.begin() + (segment - 1) * 3, 6, 0u);
     std::fill_n(expected.begin() + (segment - 1) * 4, 8, 0u);
@@ -449,10 +449,10 @@ void CheckFixedBlock(uint32_t rows, uint32_t words, uint32_t tileRows, bool subt
             std::generate_n(a.begin() + begin, words, [&] { return random(); });
             std::generate_n(b.begin() + begin, words, [&] { return random(); });
         }
-        if constexpr (key == 12 || key == 13 || key == 14 || key == 16 || key == 17 || key == 18) {
+        if constexpr (key == 12 || key == 13 || key == 14 || key == 15 || key == 16 || key == 17 || key == 18) {
             // Exercise both sides of the DMA boundaries. The wide pairs
-            // can start on an eight-row boundary, the 448-row tiles on 64.
-            constexpr uint32_t group = key == 14 ? 8 : (key == 17 ? 64 : 128);
+            // can start on an eight-row boundary, the long wide stream on 64.
+            constexpr uint32_t group = key == 14 ? 8 : (key == 15 || key == 17 ? 64 : 128);
             if ((row + 1) % group == 0) {
                 std::fill_n(a.begin() + begin, words, subtract ? 0u : UINT32_MAX);
                 std::fill_n(b.begin() + begin, words, 0u);
@@ -520,9 +520,9 @@ TEST(BigIntAddSubKernelTest, TinyFixedBatches)
 
 TEST(BigIntAddSubKernelTest, PackedFixedRows)
 {
-    CheckFixedSchedule<6>();
+    CheckFixedSchedule<6>(true);
     CheckFixedSchedule<7>(true);
-    CheckFixedSchedule<8>();
+    CheckFixedSchedule<8>(true);
     CheckFixedSchedule<9>(true);
     CheckFixedSchedule<10>(true);
     CheckFixedSchedule<11>(true);
@@ -530,6 +530,7 @@ TEST(BigIntAddSubKernelTest, PackedFixedRows)
     CheckFixedSchedule<13>(true);
     // Cover both block sizes and the transition to the shorter blocks.
     CheckFixedSchedule<14>(true);
+    CheckFixedSchedule<15>();
     CheckFixedSchedule<16>(true);
     CheckFixedSchedule<17>(true);
     CheckFixedSchedule<18>();

@@ -305,9 +305,8 @@ __aicore__ inline void SelectFixed(const AscendC::LocalTensor<int32_t> &dst,
 #endif
 }
 
-// Addition interleaves the limbs only at selection time. Subtraction
-// already has the raw difference in the strided destination blocks.
-template <uint32_t kWords, bool kSubtract>
+// Both candidates stay contiguous until the final carry/borrow selection.
+template <uint32_t kWords>
 __aicore__ inline void PackBlocks(const AscendC::LocalTensor<int32_t> &work,
                                   const AscendC::LocalTensor<int32_t> &withCarry,
                                   const AscendC::LocalTensor<int32_t> &withoutCarry,
@@ -322,9 +321,8 @@ __aicore__ inline void PackBlocks(const AscendC::LocalTensor<int32_t> &work,
     constexpr uint8_t step = kWords == 4 ? 3 : 2;
     const uint8_t repeats = count / kMaskLanes;
     const auto pattern = work[step * capacity].template ReinterpretCast<uint32_t>();
-    constexpr uint8_t off = kSubtract ? step : 1;
     SelectFixed(work, SelectAddress(propagate), propagate.template ReinterpretCast<uint8_t>(),
-                withCarry, withoutCarry, repeats, {step, 1, off, 8 * step, 8, 8 * off});
+                withCarry, withoutCarry, repeats, {step, 1, 1, 8 * step, 8, 8});
     SelectFixed(work[8 * (step - 1)], SelectAddress(generate), generate.template ReinterpretCast<uint8_t>(),
                 highIfSet, highIfClear, repeats, {step, 0, 0, 8 * step, 0, 0});
     AscendC::PipeBarrier<PIPE_V>();
@@ -1106,6 +1104,19 @@ __aicore__ inline void RunSingleWordAddTiles(GM_ADDR a, GM_ADDR b, GM_ADDR resul
     }
 }
 
+// The wide scans read and update UB words between explicit V_S and
+// S_V events. Access the words directly so GetValue/SetValue do not
+// also serialize the independent, full-tile vector arithmetic.
+template <typename T>
+__aicore__ inline auto ScalarAddress(const AscendC::LocalTensor<T> &tensor)
+{
+#if defined(ASCENDC_CPU_DEBUG) && ASCENDC_CPU_DEBUG == 1
+    return tensor.GetPhyAddr();
+#else
+    return reinterpret_cast<__ubuf__ T *>(tensor.GetPhyAddr());
+#endif
+}
+
 // Each 32-bit mask word describes 32 limbs. Four consecutive mask words
 // form one integer. First solve for both possible incoming carries, then
 // select the right result using the carry scan over the four summaries.
@@ -1159,18 +1170,18 @@ __aicore__ inline void ScanDenseWide(
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
     AscendC::Adds<int32_t, false>(incremented, sum, 1, 64, sumRepeats, unary);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-    const auto gen = groupG.template ReinterpretCast<uint64_t>();
-    const auto prop = groupP.template ReinterpretCast<uint64_t>();
+    const auto *gen = ScalarAddress(groupG.template ReinterpretCast<uint64_t>());
+    auto *prop = ScalarAddress(groupP.template ReinterpretCast<uint64_t>());
     uint64_t in[4];
 #pragma unroll
     for (uint32_t i = 0; i < 4; ++i) {
-        const uint64_t a = gen.GetValue(i) & 0x7777777777777777ULL;
-        const uint64_t b = prop.GetValue(i) & 0x7777777777777777ULL;
+        const uint64_t a = gen[i] & 0x7777777777777777ULL;
+        const uint64_t b = prop[i] & 0x7777777777777777ULL;
         in[i] = ((a | b) + a) ^ b;
     }
 #pragma unroll
     for (uint32_t i = 0; i < 4; ++i) {
-        prop.SetValue(i, in[i]);
+        prop[i] = in[i];
     }
     SyncStatic<AscendC::HardEvent::S_V>();
     SelectFixed(base, patterns[48], groupP.template ReinterpretCast<uint8_t>(), both, base, reps, bin);
@@ -1358,28 +1369,31 @@ __aicore__ inline void MakeTinyMasks(
         AscendC::Sub<int32_t, false>(rhs, bias[128], rhs, 64, 2, bin);
     }
     AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Sub<int32_t, false>(low, lhs, rhs, 64, 2, bin);
+    // The second bias vector is dead. Use it for the comparison so
+    // both normalized inputs survive until the scalar scan starts.
+    const auto cmp = bias[128];
     AscendC::Compare<int32_t, uint8_t, false>(propagate.template ReinterpretCast<uint8_t>(), lhs, rhs,
                                              AscendC::CMPMODE::EQ, 64, 2, bin);
     AscendC::PipeBarrier<PIPE_V>();
     if constexpr (kSubtract) {
-        AscendC::Max<int32_t, false>(lhs, lhs, rhs, 64, 2, bin);
+        AscendC::Max<int32_t, false>(cmp, lhs, rhs, 64, 2, bin);
     } else {
-        AscendC::Min<int32_t, false>(lhs, lhs, rhs, 64, 2, bin);
+        AscendC::Min<int32_t, false>(cmp, lhs, rhs, 64, 2, bin);
     }
     AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Compare<int32_t, uint8_t, false>(generate.template ReinterpretCast<uint8_t>(), lhs, rhs,
+    AscendC::Compare<int32_t, uint8_t, false>(generate.template ReinterpretCast<uint8_t>(), cmp, rhs,
                                              AscendC::CMPMODE::EQ, 64, 2, bin);
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    AscendC::Sub<int32_t, false>(low, lhs, rhs, 64, 2, bin);
+    AscendC::PipeBarrier<PIPE_V>();
     AscendC::Adds<int32_t, false>(lhs, low, -1, 64, 2, {1, 1, 8, 8});
 }
 
-// With bias 2^31 on unsigned limbs and 0 on the signed top limb,
-// compare (a + bias) with (~b + bias) in signed order. Equality gives
-// P and >= gives Q = G | P. Their difference is the wrapping sum + 1.
-// Keep both candidates contiguous until selection, so the arithmetic
-// and both input reads of VSEL use consecutive 32-byte blocks.
-template <bool kPrepared>
+// Bias both operands by 2^31 on unsigned limbs and zero on the signed
+// top limb. For addition compare a with ~b, for subtraction compare a
+// with b. Equality is P in both cases. Q = G | P uses >= for carry and
+// <= for borrow, so the packed scan is identical for the two modes.
+template <bool kSubtract>
 __aicore__ inline void MakeDenseMasks(
     const AscendC::LocalTensor<int32_t> &lhs, const AscendC::LocalTensor<int32_t> &rhs,
     const AscendC::LocalTensor<int32_t> &work, const AscendC::LocalTensor<int32_t> &bias,
@@ -1389,53 +1403,32 @@ __aicore__ inline void MakeDenseMasks(
     const uint8_t repeats = count / 64;
     const AscendC::BinaryRepeatParams bin{1, 1, 1, 8, 8, 8};
     const AscendC::UnaryRepeatParams unary{1, 1, 8, 8};
-    if constexpr (!kPrepared) {
-        AscendC::Add<int32_t, false>(lhs, lhs, bias, 64, repeats, {1, 1, 1, 8, 8, 0});
+    const AscendC::BinaryRepeatParams broadcast{1, 1, 1, 8, 0, 8};
+    if constexpr (kSubtract) {
+        AscendC::Add<int32_t, false>(rhs, bias[64], rhs, 64, repeats, broadcast);
+    } else {
+        AscendC::Sub<int32_t, false>(rhs, bias[64], rhs, 64, repeats, broadcast);
     }
-    AscendC::Sub<int32_t, false>(rhs, bias[64], rhs, 64, repeats, {1, 1, 1, 8, 0, 8});
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Compare<int32_t, uint8_t, false>(propagate.template ReinterpretCast<uint8_t>(), lhs, rhs,
                                              AscendC::CMPMODE::EQ, 64, repeats, bin);
     // The extra 256 bytes put the comparison input opposite rhs in UB.
     const auto cmp = work[64];
-    AscendC::Min<int32_t, false>(cmp, lhs, rhs, 64, repeats, bin);
+    if constexpr (kSubtract) {
+        AscendC::Max<int32_t, false>(cmp, lhs, rhs, 64, repeats, bin);
+    } else {
+        AscendC::Min<int32_t, false>(cmp, lhs, rhs, 64, repeats, bin);
+    }
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Compare<int32_t, uint8_t, false>(generate.template ReinterpretCast<uint8_t>(), cmp, rhs,
                                              AscendC::CMPMODE::EQ, 64, repeats, bin);
-    AscendC::Sub<int32_t, false>(lhs, lhs, rhs, 64, repeats, bin);
+    // The normalized difference is a + b + 1 or a - b. Leave the
+    // candidate for an incoming carry/borrow in lhs in either mode.
+    const auto diff = kSubtract ? rhs : lhs;
+    const auto oneLess = kSubtract ? lhs : rhs;
+    AscendC::Sub<int32_t, false>(diff, lhs, rhs, 64, repeats, bin);
     AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Adds<int32_t, false>(rhs, lhs, -1, 64, repeats, unary);
-}
-
-// For D = x - y, x <= (D - 1 mod 2^32) iff x <= y. Bias both sides
-// to compare unsigned limbs. The signed top limb uses the original x
-// and biased D - 1, which gives x <= y in signed order at that lane.
-__aicore__ inline void MakeBorrowMasks(
-    const AscendC::LocalTensor<int32_t> &lhs, const AscendC::LocalTensor<int32_t> &rhs,
-    const AscendC::LocalTensor<int32_t> &low, const AscendC::LocalTensor<int32_t> &bias,
-    const AscendC::LocalTensor<uint64_t> &generate, const AscendC::LocalTensor<uint64_t> &propagate,
-    uint32_t count)
-{
-    const uint8_t repeats = count / 64;
-    const AscendC::BinaryRepeatParams bin{1, 1, 1, 8, 8, 8};
-    const AscendC::BinaryRepeatParams parity{1, 1, 1, 16, 16, 0};
-    const AscendC::UnaryRepeatParams unary{1, 1, 8, 8};
-    AscendC::Sub<int32_t, false>(low, lhs, rhs, 64, repeats, {2, 1, 1, 16, 8, 8});
-    AscendC::PipeBarrier<PIPE_V>();
-    // Use the opposite UB bank group for the bias of each 256-byte chunk.
-    AscendC::Add<int32_t, false>(rhs, lhs, bias[64], 64, repeats / 2, parity);
-    AscendC::Add<int32_t, false>(rhs[64], lhs[64], bias, 64, repeats / 2, parity);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Adds<int32_t, false>(lhs, low, INT32_MAX, 64, repeats, {1, 2, 8, 16});
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Compares<int32_t, uint8_t, false>(propagate.template ReinterpretCast<uint8_t>(), lhs,
-                                               INT32_MAX, AscendC::CMPMODE::EQ, 64, repeats, unary);
-    AscendC::Max<int32_t, false>(rhs, rhs, lhs, 64, repeats, bin);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Compare<int32_t, uint8_t, false>(generate.template ReinterpretCast<uint8_t>(), lhs, rhs,
-                                             AscendC::CMPMODE::EQ, 64, repeats, bin);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Adds<int32_t, false>(lhs, lhs, INT32_MIN, 64, repeats, unary);
+    AscendC::Adds<int32_t, false>(oneLess, diff, -1, 64, repeats, unary);
 }
 
 // A single 4096-bit row fits in two 64-bit masks. Its two halves share
@@ -1478,16 +1471,18 @@ __aicore__ inline void RunTinyWide(const AscendC::GlobalTensor<uint32_t> &a,
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
     MakeTinyMasks<kSubtract>(lhs, rhs, low, bias, inclusive, prop);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-    const uint64_t q0 = inclusive.GetValue(0);
-    const uint64_t p0 = prop.GetValue(0);
-    const uint64_t q1 = inclusive.GetValue(1);
-    const uint64_t p1 = prop.GetValue(1);
+    const auto *gen = ScalarAddress(inclusive);
+    auto *bits = ScalarAddress(prop);
+    const uint64_t q0 = gen[0];
+    const uint64_t p0 = bits[0];
+    const uint64_t q1 = gen[1];
+    const uint64_t p1 = bits[1];
     const uint64_t s0 = q0 + q0 - p0;
     const uint64_t s1 = q1 + q1 - p1 + ((q0 - (s0 & p0)) >> 63);
-    prop.SetValue(0, s0 ^ p0);
-    prop.SetValue(1, s1 ^ p1);
+    bits[0] = s0 ^ p0;
+    bits[1] = s1 ^ p1;
     const int32_t lastBit = (q1 - (s1 & p1)) >> 63;
-    low.SetValue(128, kSubtract ? -lastBit : lastBit - 1);
+    ScalarAddress(low)[128] = kSubtract ? -lastBit : lastBit - 1;
     SyncStatic<AscendC::HardEvent::S_V>();
     AscendC::PipeBarrier<PIPE_V>();
     SelectFixed(low, address, prop.template ReinterpretCast<uint8_t>(), kSubtract ? lhs : low, kSubtract ? low : lhs,
@@ -1591,8 +1586,8 @@ __aicore__ inline void ScanShortRows(
     AscendC::PipeBarrier<PIPE_V>();
 }
 
-// Subtraction can release rhs after the scan. Addition still needs rhs
-// for selection. The packed left slot is held through the MTE3 write.
+// Keep rhs until selection finishes, then recycle it for the next read.
+// The packed left slot stays live until MTE3 has finished writing it.
 template <uint32_t kWords, bool kSubtract, uint32_t kTileRows, uint32_t kMinRows, uint32_t kMaxRows>
 __aicore__ inline void RunFixedStream(
     const AscendC::GlobalTensor<uint32_t> &a, const AscendC::GlobalTensor<uint32_t> &b,
@@ -1633,21 +1628,18 @@ __aicore__ inline void RunFixedStream(
     // 1536 and 1664 rows share a 768-row first read and end with 768
     // or 896 rows. All three GM streams stay aligned to 512 bytes.
     constexpr uint32_t headRows = kTiles == 2 ? kMaxRows - kTileRows : kTileRows;
-    constexpr bool kSplitEnds = !kSubtract && kHasTail && kTiles > 2;
+    constexpr bool kSplitEnds = kHasTail && kTiles > 2;
     static_assert(kTiles != 2 || (headRows % 128 == 0 && kMinRows > headRows),
                   "both tiles must be nonempty and aligned");
     static_assert(!kSplitEnds || kTileRows % 64 == 0, "split tiles need whole 64-row groups");
     const uint32_t edgeRows = kSplitEnds ? rows - (kTiles - 2) * kTileRows : 0;
     const uint32_t first = kSplitEnds ? (edgeRows / 256) * 128 : headRows;
     const uint32_t initial = (kTiles == 1 ? rows : first) * kWords;
-    // A resident tile can normalize the first input while the second is in flight.
-    constexpr bool kPrepared = kTiles <= 2 && !kSubtract;
+    // Normalize the first input while MTE2 is loading the second.
     AscendC::DataCopy(dmaA, a, initial);
-    if constexpr (kPrepared) {
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
-    }
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
     AscendC::DataCopy(dmaB, b, initial);
-    if constexpr (kSplitEnds) {
+    if constexpr (kTiles > 2) {
         // Queue the first full tile in the other slot before preparing the masks.
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
         AscendC::DataCopy(dmaB[capacity], b[initial], capacity);
@@ -1659,9 +1651,7 @@ __aicore__ inline void RunFixedStream(
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
         const uint32_t rest = rows * kWords - initial;
         AscendC::DataCopy(dmaA[leftPitch], a[initial], rest);
-        if constexpr (kPrepared) {
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
-        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
         AscendC::DataCopy(dmaB[capacity], b[initial], rest);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
     }
@@ -1676,9 +1666,9 @@ __aicore__ inline void RunFixedStream(
     AscendC::Duplicate(SelectAddress(propagate), pAddr, 8);
     constexpr uint64_t ends = ShortRowEnds<kWords, kWords - 1>();
     uint64_t signLanes[2]{ends, 0};
-    // Subtraction reads two copies of the bias and only needs a single
-    // 32-byte block of -1 for the sign word. Keep it outside the scan.
-    static_assert(!kSubtract || scanWords <= kSelectWord - 8, "sign block overlaps mask");
+    // Subtraction uses the same bias for both operands. Addition
+    // subtracts b from bias - 1 to fold the complement into this step.
+    static_assert(!kSubtract || (kWords == 8 && scanWords <= kSelectWord - 8), "sign block overlaps mask");
     const auto zeroBias = high;
     const auto minusBias = kSubtract ? generate.template ReinterpretCast<int32_t>()[kSelectWord - 8] : high[64];
     constexpr uint8_t copies = kSubtract ? 2 : 1;
@@ -1730,42 +1720,34 @@ __aicore__ inline void RunFixedStream(
         packedSlot ^= leftPitch;
         const auto rhs = right[slot];
         slot ^= capacity;
-        if constexpr (kPrepared) {
+        if constexpr (kTiles <= 2) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(row == 0 ? EVENT_ID2 : EVENT_ID3);
-            AscendC::Add<int32_t, false>(lhs, lhs, zeroBias, 64, count / 64, {1, 1, 1, 8, 8, 0});
-        }
-        if constexpr (kTiles == 2) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(row == 0 ? EVENT_ID0 : EVENT_ID1);
-        } else if (kSplitEnds && row == 0) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+        } else if (row == 0) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
         } else {
             SyncStatic<AscendC::HardEvent::MTE2_V>();
         }
-        if (kTiles > 2 && next < rows && (!kSplitEnds || row > 0)) {
-            if (row != 0) {
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-            }
+        // Broadcast on the first source port and stream the second.
+        AscendC::Add<int32_t, false>(lhs, zeroBias, lhs, 64, count / 64, {1, 1, 1, 8, 0, 8});
+        if constexpr (kTiles == 1) {
+            SyncStatic<AscendC::HardEvent::MTE2_V>();
+        } else if constexpr (kTiles == 2) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(row == 0 ? EVENT_ID0 : EVENT_ID1);
+        } else if (row == 0) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+        }
+        if (kTiles > 2 && row != 0 && next < rows) {
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
             const uint32_t n = kHasTail && next + kTileRows > rows ?
                                (rows - next) * kWords : capacity;
             AscendC::DataCopy(dmaB[slot], b[next * kWords], n);
-            if (row != 0) {
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-            }
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
             AscendC::DataCopy(dmaA[packedSlot], a[next * kWords], n);
         }
-        if constexpr (kSubtract) {
-            static_assert(kWords == 8 && kTileRows % 128 == 0 && !kPrepared, "borrow scan needs paired repeats");
-            MakeBorrowMasks(lhs, rhs, work, zeroBias, generate, propagate, count);
-        } else {
-            MakeDenseMasks<kPrepared>(lhs, rhs, work, zeroBias, generate, propagate, count);
-        }
-        ScanShortRows<kWords, capacity>(generate, propagate, kSubtract ? rhs : work, keep);
-        if (kSubtract && kTiles > 2 && next + kTileRows < rows) {
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-        }
-        PackBlocks<kWords, kSubtract>(work, lhs, kSubtract ? work : rhs, highIfSet, highIfClear,
-                                      propagate, generate, output, count, capacity);
-        if (!kSubtract && kTiles > 2 && next + kTileRows < rows) {
+        MakeDenseMasks<kSubtract>(lhs, rhs, work, zeroBias, generate, propagate, count);
+        ScanShortRows<kWords, capacity>(generate, propagate, work, keep);
+        PackBlocks<kWords>(work, lhs, rhs, highIfSet, highIfClear, propagate, generate, output, count, capacity);
+        if (kTiles > 2 && next + kTileRows < rows) {
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
         }
         SyncStatic<AscendC::HardEvent::V_MTE3>();
@@ -1914,7 +1896,7 @@ __aicore__ inline void RunTriplets(const AscendC::GlobalTensor<uint32_t> &a,
     constexpr uint32_t segment = bigint_fixed::TripletSegmentRows(kRows);
     constexpr bool split = segment < kRows;
     static_assert(segment % 128 == 0 && 4 * segment / 64 <= 255, "invalid triplet segment");
-    static_assert(!split || kRows == 2 * segment, "triplet segment size mismatch");
+    static_assert(kRows <= 2 * segment, "triplet segment size mismatch");
     constexpr uint32_t bytes = 4 * kRows * sizeof(uint32_t);
     constexpr uint32_t gap = bigint_fixed::kBankPaddingBytes;
     constexpr uint32_t bAddr = bytes + gap;
@@ -2056,7 +2038,7 @@ __aicore__ inline void RunFixedTile(GM_ADDR a, GM_ADDR b, GM_ADDR result)
         constexpr uint32_t maxTiles = (largeRows + tile.capacityRows - 1) / tile.capacityRows;
         // A short block can have one less full tile. Splitting the two
         // ends still produces the same number of nonempty transfers.
-        constexpr bool splitEnds = !tile.subtract && hasTail && maxTiles > 2;
+        constexpr bool splitEnds = hasTail && maxTiles > 2;
         static_assert(smallRows > (maxTiles - 1) * tile.capacityRows ||
                       (splitEnds && tile.capacityRows >= 256 && smallRows == (maxTiles - 1) * tile.capacityRows),
                       "all blocks must have the same number of nonempty tiles");
