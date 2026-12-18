@@ -413,7 +413,7 @@ TEST(BigIntAddSubKernelTest, TripletSignAndTileBoundaries)
     // Check cancellation and positive overflow on opposite sides of
     // the boundary where the two segments reuse the widening buffer.
     constexpr auto segment = bigint_fixed::TripletSegmentRows(FixedTile<12>().capacityRows);
-    static_assert(segment < rows && rows < 2 * segment, "expected a shorter second triplet segment");
+    static_assert(segment < rows && rows <= 2 * segment, "expected two triplet segments");
     std::fill_n(a.begin() + (segment - 1) * 3, 6, UINT32_MAX);
     std::fill_n(b.begin() + (segment - 1) * 3, 6, 0u);
     std::fill_n(expected.begin() + (segment - 1) * 4, 8, 0u);

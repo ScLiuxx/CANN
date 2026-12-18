@@ -1531,12 +1531,21 @@ __aicore__ constexpr uint32_t ScanMaskWords(uint32_t limbs)
 // Each 16-bit lane holds one, two or four rows. With Q = G | P, the
 // propagating limbs without carry-in are P & (2*Q - P). Subtracting that
 // subset from Q gives carry-out. Mask row ends before shifting to the left.
-template <uint32_t kWords, uint32_t kCapacity, bool kExtension = true>
+template <uint32_t kWords, uint32_t kCapacity, bool kExtension, bool kHasTail = false>
 __aicore__ inline void ScanShortRows(
     const AscendC::LocalTensor<uint64_t> &generate, const AscendC::LocalTensor<uint64_t> &propagate,
-    const AscendC::LocalTensor<int32_t> &scratch, const AscendC::LocalTensor<int16_t> &keep)
+    const AscendC::LocalTensor<int32_t> &scratch, const AscendC::LocalTensor<int16_t> &keep,
+    uint32_t count = kCapacity)
 {
-    constexpr uint8_t repeats = ScanMaskWords(kCapacity) / 64;
+    // A full 128-lane repeat consumes 2048 comparison bits. With short
+    // tiles, count only the valid 16-bit lanes instead of clearing padding.
+    // Triplets reuse the initialized tail of the widening buffer.
+    constexpr bool partial = kExtension && (kHasTail || kCapacity % 2048 != 0);
+    constexpr uint8_t repeats = partial ? 1 : ScanMaskWords(kCapacity) / 64;
+    if constexpr (partial) {
+        AscendC::SetMaskCount();
+        AscendC::SetVectorMask<int16_t, AscendC::MaskMode::COUNTER>(0, count / 16);
+    }
     const AscendC::BinaryRepeatParams bin{1, 1, 1, 8, 8, 8};
     const AscendC::BinaryRepeatParams broadcast{1, 1, 0, 8, 8, 0};
     const auto q = generate.template ReinterpretCast<int16_t>();
@@ -1584,6 +1593,27 @@ __aicore__ inline void ScanShortRows(
         AscendC::Add<int16_t, false>(p, x, x, 128, repeats, bin);
     }
     AscendC::PipeBarrier<PIPE_V>();
+    if constexpr (partial) {
+        AscendC::SetMaskNorm();
+        AscendC::ResetMask();
+    }
+}
+
+// All vector constants here fill one 32-byte data block.
+template <typename T>
+__aicore__ inline void FillBlock(const AscendC::LocalTensor<T> &out, T value)
+{
+    AscendC::Duplicate(out, value, uint64_t{32 / sizeof(T)}, 1, 1, 8);
+}
+
+// For each 24 lanes, keep 0..3, 11..15 and 23 for two results with
+// their extensions. The eight copies of 0x80f80f span three 64-bit words.
+__aicore__ inline void PreparePairs(const AscendC::LocalTensor<uint32_t> &pattern)
+{
+    auto *bits = ScalarAddress(pattern.template ReinterpretCast<uint64_t>());
+    bits[0] = 0xf80f80f80f80f80fULL;
+    bits[1] = 0x0f80f80f80f80f80ULL;
+    bits[2] = 0x80f80f80f80f80f8ULL;
 }
 
 // Keep rhs until selection finishes, then recycle it for the next read.
@@ -1624,9 +1654,8 @@ __aicore__ inline void RunFixedStream(
 #endif
     const auto dmaA = left.template ReinterpretCast<uint32_t>();
     const auto dmaB = right.template ReinterpretCast<uint32_t>();
-    // For two tiles, always issue the smaller head first. For example,
-    // 1536 and 1664 rows share a 768-row first read and end with 768
-    // or 896 rows. All three GM streams stay aligned to 512 bytes.
+    // With two tiles, use the same aligned first transfer on every core.
+    // On the 24-core grid the second transfer then holds 1280 or 1408 rows.
     constexpr uint32_t headRows = kTiles == 2 ? kMaxRows - kTileRows : kTileRows;
     constexpr bool kSplitEnds = kHasTail && kTiles > 2;
     static_assert(kTiles != 2 || (headRows % 128 == 0 && kMinRows > headRows),
@@ -1656,14 +1685,8 @@ __aicore__ inline void RunFixedStream(
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
     }
 
-    // A complete scan repeat consumes 2048 comparison bits. Full tiles
-    // overwrite every bit, so only a rounded-up mask needs initialization.
-    if constexpr (kHasTail || capacity % 2048 != 0) {
-        AscendC::Duplicate(generate.template ReinterpretCast<int32_t>(), 0, scanWords);
-        AscendC::Duplicate(propagate.template ReinterpretCast<int32_t>(), 0, scanWords);
-    }
-    AscendC::Duplicate(SelectAddress(generate), gAddr, 8);
-    AscendC::Duplicate(SelectAddress(propagate), pAddr, 8);
+    FillBlock(SelectAddress(generate), gAddr);
+    FillBlock(SelectAddress(propagate), pAddr);
     constexpr uint64_t ends = ShortRowEnds<kWords, kWords - 1>();
     uint64_t signLanes[2]{ends, 0};
     // Subtraction uses the same bias for both operands. Addition
@@ -1672,34 +1695,30 @@ __aicore__ inline void RunFixedStream(
     const auto zeroBias = high;
     const auto minusBias = kSubtract ? generate.template ReinterpretCast<int32_t>()[kSelectWord - 8] : high[64];
     constexpr uint8_t copies = kSubtract ? 2 : 1;
-    AscendC::Duplicate(zeroBias, INT32_MIN, 64 * copies);
+    AscendC::Duplicate(zeroBias, INT32_MIN, uint64_t{64}, copies, 1, 8);
     if constexpr (kSubtract) {
-        AscendC::Duplicate(minusBias, -1, 8);
+        FillBlock(minusBias, -1);
     }
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Duplicate(zeroBias, 0, signLanes, copies, 1, 8);
     AscendC::PipeBarrier<PIPE_V>();
     if constexpr (!kSubtract) {
-        AscendC::Adds(minusBias, zeroBias, -1, 64);
+        AscendC::Adds(minusBias, zeroBias, -1, uint64_t{64}, 1, {1, 1, 8, 8});
     }
     constexpr uint32_t group = kWords == 16 ? 8 : 0;
     const auto highIfSet = kSubtract ? minusBias : zeroBias[group];
     const auto highIfClear = kSubtract ? zeroBias : minusBias[group];
     const auto keep = generate.template ReinterpretCast<int16_t>()[(maskSpace - 64) / 2];
     if constexpr (kWords != 16) {
-        AscendC::Duplicate(keep, static_cast<int16_t>(kWords == 4 ? 0x7777 : 0x7f7f), 16);
+        FillBlock(keep, static_cast<int16_t>(kWords == 4 ? 0x7777 : 0x7f7f));
     }
     const auto pattern = work[workSize / 4].template ReinterpretCast<uint32_t>();
     if constexpr (kWords == 4) {
-        // Four-word pairs use a 24-lane input pattern.
-        uint64_t mask0[2]{0x9, 0}, mask1[2]{0x12, 0}, mask2[2]{0x24, 0};
-        AscendC::Duplicate(pattern, 0x0f80f80fu, mask0, 1, 1, 3);
-        AscendC::Duplicate(pattern, 0xf80f80f8u, mask1, 1, 1, 3);
-        AscendC::Duplicate(pattern, 0x80f80f80u, mask2, 1, 1, 3);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Duplicate(generate.template ReinterpretCast<uint32_t>()[maskSpace / 4 - 8], 0xf0f0f0f0u, 8);
+        PreparePairs(pattern);
+        SyncStatic<AscendC::HardEvent::S_V>();
+        FillBlock(generate.template ReinterpretCast<uint32_t>()[maskSpace / 4 - 8], 0xf0f0f0f0u);
     } else {
-        AscendC::Duplicate(pattern, kWords == 8 ? 0x80ff80ffu : 0x80ff00ffu, 8);
+        FillBlock(pattern, kWords == 8 ? 0x80ff80ffu : 0x80ff00ffu);
     }
     AscendC::ResetMask();
 
@@ -1745,7 +1764,7 @@ __aicore__ inline void RunFixedStream(
             AscendC::DataCopy(dmaA[packedSlot], a[next * kWords], n);
         }
         MakeDenseMasks<kSubtract>(lhs, rhs, work, zeroBias, generate, propagate, count);
-        ScanShortRows<kWords, capacity>(generate, propagate, work, keep);
+        ScanShortRows<kWords, capacity, true, kHasTail>(generate, propagate, work, keep, count);
         PackBlocks<kWords>(work, lhs, rhs, highIfSet, highIfClear, propagate, generate, output, count, capacity);
         if (kTiles > 2 && next + kTileRows < rows) {
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);

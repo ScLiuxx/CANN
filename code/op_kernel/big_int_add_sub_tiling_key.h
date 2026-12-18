@@ -66,18 +66,18 @@ struct Tile {
 // A whole 128-row group aligns both inputs and the expanded output to
 // 512 bytes. Limit the number of cores on short jobs to amortize dispatch.
 constexpr Tile tiles[] = {
-    {BIGINTADDSUB_TPL_SCH_MODE_6,     4096,   1, 16,  256, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_7,    65536,   1, 32, 2048, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_8,     4096,   3, 32,  128, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_9,     4096,   4, 32,  128, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_10,    4096,   8, 32,  128, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_11,    4096,  16, 32,  128, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_12,   65536,   3, 40, 1664, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_13,   65536,   4, 40, 1024, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_14,    4096, 128, 40,   64, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_6,     4096,   1,  4, 1024, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_7,    65536,   1, 16, 4096, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_8,     4096,   3,  8,  512, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_9,     4096,   4, 16,  256, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_10,    4096,   8, 16,  256, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_11,    4096,  16, 16,  256, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_12,   65536,   3, 20, 3328, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_13,   65536,   4, 24, 1408, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_14,    4096, 128, 32,   64, false},
     {BIGINTADDSUB_TPL_SCH_MODE_15,   65536, 128, 40,   64, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_16,   65536,   8, 40,  896, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_17,   65536,  16, 40,  448, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_16,   65536,   8, 32,  896, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_17,   65536,  16, 32,  448, false},
     {BIGINTADDSUB_TPL_SCH_MODE_18,1048576,   8, 40,  896, true},
 };
 
@@ -94,10 +94,10 @@ constexpr unsigned kBankPaddingBytes = 256;
 constexpr unsigned kMaskSpaceBytes = 1024 + kBankPaddingBytes;
 
 // Each segment has its own input and output slots. Share the widening
-// buffer. A 1024-row front leaves 512 or 640 rows on the 40-core grid.
+// buffer across the two segments of the larger triplet blocks.
 constexpr unsigned TripletSegmentRows(unsigned rows)
 {
-    return rows > 1024 ? 1024 : rows;
+    return rows > 2048 ? rows / 2 : rows;
 }
 
 // The C++11 tiling generator and device must agree on the last byte of UB.
