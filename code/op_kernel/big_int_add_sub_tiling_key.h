@@ -73,7 +73,7 @@ constexpr Tile tiles[] = {
     {BIGINTADDSUB_TPL_SCH_MODE_10,    4096,   8, 16,  256, false},
     {BIGINTADDSUB_TPL_SCH_MODE_11,    4096,  16, 16,  256, false},
     {BIGINTADDSUB_TPL_SCH_MODE_12,   65536,   3, 20, 3328, false},
-    {BIGINTADDSUB_TPL_SCH_MODE_13,   65536,   4, 24, 1408, false},
+    {BIGINTADDSUB_TPL_SCH_MODE_13,   65536,   4, 24, 1536, false},
     {BIGINTADDSUB_TPL_SCH_MODE_14,    4096, 128, 32,   64, false},
     {BIGINTADDSUB_TPL_SCH_MODE_15,   65536, 128, 40,   64, false},
     {BIGINTADDSUB_TPL_SCH_MODE_16,   65536,   8, 32,  896, false},

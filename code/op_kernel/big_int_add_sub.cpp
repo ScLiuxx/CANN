@@ -1655,7 +1655,8 @@ __aicore__ inline void RunFixedStream(
     const auto dmaA = left.template ReinterpretCast<uint32_t>();
     const auto dmaB = right.template ReinterpretCast<uint32_t>();
     // With two tiles, use the same aligned first transfer on every core.
-    // On the 24-core grid the second transfer then holds 1280 or 1408 rows.
+    // On the 24-core grid this gives a 1280-row head and a 1408- or
+    // 1536-row tail, all aligned to both DMA blocks and vector repeats.
     constexpr uint32_t headRows = kTiles == 2 ? kMaxRows - kTileRows : kTileRows;
     constexpr bool kSplitEnds = kHasTail && kTiles > 2;
     static_assert(kTiles != 2 || (headRows % 128 == 0 && kMinRows > headRows),
